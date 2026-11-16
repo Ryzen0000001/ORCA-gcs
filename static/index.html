@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="id" data-bs-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ORCA V4 | GCS</title>
+  <link rel="stylesheet" href="vendor/bootstrap.min.css">
+  <style>
+    body { background: #f4f6f9; }
+    .brand { color: #0b3a6e; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .tile .v { font-size: 1.6rem; font-weight: 600; color: #0b3a6e; }
+    kbd { min-width: 2.2rem; text-align: center; }
+    kbd.on { background: #0d6efd; color: #fff; }
+    #log { height: 11rem; overflow: auto; font-size: .8rem; }
+    #armBtn { position: relative; overflow: hidden; }
+    #armBtn i { position: absolute; inset: 0 auto 0 0; width: 0; background: rgba(255, 255, 255, .45); }
+    #armBtn.hold i { width: 100%; transition: width 1s linear; }
+  </style>
+</head>
+<body>
+<nav class="navbar bg-white border-bottom px-3 gap-3 flex-wrap">
+  <span class="navbar-brand brand fw-semibold mb-0">ORCA V4 <span class="text-secondary fw-normal">/ Ground Control Station</span></span>
+  <div class="input-group input-group-sm w-auto">
+    <span class="input-group-text">Jetson</span>
+    <input id="host" type="text" class="form-control" style="width:9.5rem">
+    <input id="port" type="number" class="form-control" style="width:5.5rem">
+    <button id="connect" class="btn btn-outline-primary">Hubungkan</button>
+  </div>
+  <div class="ms-auto d-flex gap-2 align-items-center">
+    <span id="linkBadge" class="badge text-bg-secondary">DISCONNECTED</span>
+    <span id="armBadge" class="badge text-bg-secondary">ARM: —</span>
+    <span id="age" class="small text-secondary mono">—</span>
+  </div>
+</nav>
+
+<main class="container-fluid p-3">
+  <div class="row g-3">
+    <div class="col-xl-8">
+      <div class="card shadow-sm mb-3">
+        <div class="card-header d-flex justify-content-between align-items-center">
+          <span class="fw-semibold">Kamera</span>
+          <button id="camReload" class="btn btn-sm btn-outline-secondary">Muat ulang</button>
+        </div>
+        <div class="ratio ratio-4x3 bg-dark rounded-bottom">
+          <img id="cam" alt="" class="object-fit-contain">
+          <div id="camMsg" class="d-flex align-items-center justify-content-center text-white-50 text-center p-3">Menunggu koneksi…</div>
+        </div>
+      </div>
+      <div id="tiles" class="row row-cols-2 row-cols-md-4 g-2"></div>
+    </div>
+
+    <div class="col-xl-4">
+      <div class="card shadow-sm mb-3">
+        <div class="card-header fw-semibold">Kontrol manual</div>
+        <div class="card-body">
+          <div class="form-check form-switch fs-5">
+            <input class="form-check-input" type="checkbox" id="manual" disabled>
+            <label class="form-check-label" for="manual">Manual keyboard</label>
+          </div>
+          <div class="small text-secondary my-2">W/S maju-mundur · A/D geser · ↑/↓ naik-turun · ←/→ yaw · Spasi = DISARM. Lepas tombol = netral (1500).</div>
+          <div id="keys" class="d-flex flex-wrap gap-1 mb-2">
+            <kbd data-k="KeyW">W</kbd><kbd data-k="KeyA">A</kbd><kbd data-k="KeyS">S</kbd><kbd data-k="KeyD">D</kbd>
+            <kbd data-k="ArrowUp">↑</kbd><kbd data-k="ArrowDown">↓</kbd><kbd data-k="ArrowLeft">←</kbd><kbd data-k="ArrowRight">→</kbd>
+          </div>
+          <div id="frame" class="mono small mb-3">—</div>
+          <div class="d-grid gap-2">
+            <button id="armBtn" class="btn btn-warning" disabled><i></i><span class="position-relative">Tahan 1 dtk untuk ARM</span></button>
+            <button id="disarmBtn" class="btn btn-danger" disabled>DISARM / NETRAL</button>
+          </div>
+          <div class="form-text">ARM hanya permintaan. Status asli Pixhawk ada di badge ARM (kanan atas).</div>
+        </div>
+      </div>
+
+      <div class="card shadow-sm mb-3">
+        <div class="card-header fw-semibold">Sensor &amp; misi</div>
+        <div class="card-body">
+          <div id="sensors"></div>
+          <hr class="my-2">
+          <div id="missions"></div>
+        </div>
+      </div>
+
+      <div class="card shadow-sm">
+        <div class="card-header fw-semibold">Log sistem</div>
+        <div class="card-body p-2"><div id="log" class="mono"></div></div>
+      </div>
+    </div>
+  </div>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
