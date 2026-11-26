@@ -1,93 +1,98 @@
 <!doctype html>
 <html lang="id" data-bs-theme="light">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ORCA V4 | GCS</title>
-  <link rel="stylesheet" href="vendor/bootstrap.min.css">
-  <style>
-    body { background: #f4f6f9; }
-    .brand { color: #0b3a6e; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
-    .tile .v { font-size: 1.6rem; font-weight: 600; color: #0b3a6e; }
-    kbd { min-width: 2.2rem; text-align: center; }
-    kbd.on { background: #0d6efd; color: #fff; }
-    #log { height: 11rem; overflow: auto; font-size: .8rem; }
-    #armBtn { position: relative; overflow: hidden; }
-    #armBtn i { position: absolute; inset: 0 auto 0 0; width: 0; background: rgba(255, 255, 255, .45); }
-    #armBtn.hold i { width: 100%; transition: width 1s linear; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORCA V4 | GCS</title>
+<link rel="stylesheet" href="vendor/bootstrap.min.css">
+<style>
+:root { --bd: #E5E7EB; --tx: #1F2937; --mut: #6B7280; --pri: #2563EB }
+body { background: #F3F4F6; color: var(--tx); height: 100vh; display: flex; flex-direction: column; font-size: .9rem }
+.mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums }
+.mut { color: var(--mut) }
+.card { border: 1px solid var(--bd); border-radius: 8px }
+.card h6 { font-weight: 700; margin: 0 }
+.pill { font-size: .65rem; font-weight: 700; color: #fff; background: #374151; border-radius: 4px; padding: 3px 8px }
+.pill.ok { background: #10B981 } .pill.bad { background: #EF4444 } .pill.warn { background: #D97706 }
+.btn-outline-primary { --bs-btn-color: var(--pri); --bs-btn-border-color: var(--pri); --bs-btn-hover-bg: var(--pri); --bs-btn-hover-border-color: var(--pri); --bs-btn-disabled-color: var(--pri); --bs-btn-disabled-border-color: var(--pri) }
+.cb { --bs-btn-border-color: transparent; --bs-btn-hover-border-color: transparent; --bs-btn-active-border-color: transparent; --bs-btn-active-bg: var(--bs-btn-hover-bg); --bs-btn-active-color: var(--bs-btn-hover-color); --bs-btn-disabled-bg: var(--bs-btn-bg); --bs-btn-disabled-color: var(--bs-btn-color); --bs-btn-disabled-border-color: transparent }
+.rec { --bs-btn-bg: #EF4444; --bs-btn-color: #fff; --bs-btn-hover-bg: #DC2626; --bs-btn-hover-color: #fff }
+.gray { --bs-btn-bg: #E5E7EB; --bs-btn-color: var(--tx); --bs-btn-hover-bg: #D1D5DB; --bs-btn-hover-color: var(--tx) }
+.stop { --bs-btn-bg: #FEE2E2; --bs-btn-color: #B91C1C; --bs-btn-hover-bg: #FECACA; --bs-btn-hover-color: #B91C1C }
+.arm { --bs-btn-bg: #FACC15; --bs-btn-color: var(--tx); --bs-btn-hover-bg: #EAB308; --bs-btn-hover-color: var(--tx); font-weight: 700 }
+.dis { --bs-btn-bg: #F87171; --bs-btn-color: #fff; --bs-btn-hover-bg: #EF4444; --bs-btn-hover-color: #fff; font-weight: 700 }
+#panes { flex: 1; min-height: 0; display: flex; padding: 12px 14px }
+#left { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px }
+#split { width: 8px; cursor: col-resize; flex: none }
+#right { width: 380px; min-width: 280px; display: flex; flex-direction: column; gap: 8px; overflow: auto }
+.camcard { flex: 1; min-height: 0; display: flex; flex-direction: column }
+.cam { flex: 1; min-height: 240px; position: relative; background: #1E232A; border-radius: 4px; margin: 0 12px 6px }
+#cam, #camMsg { position: absolute; inset: 0; width: 100%; height: 100% }
+#cam { object-fit: contain }
+#camMsg { display: flex; align-items: center; justify-content: center; color: #9CA3AF; pointer-events: none }
+#tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px }
+.tile { padding: 8px 12px; min-height: 72px }
+.tile .v { font-size: 1rem; font-weight: 700 }
+kbd { background: var(--tx); color: #fff; font-size: .65rem; font-weight: 700; min-width: 24px; text-align: center; padding: 3px 0 }
+kbd.on { background: var(--pri) }
+.nm { width: 6rem; font-size: .75rem }
+.nb { font-size: .65rem; padding: 2px 10px }
+.logcard { flex: 1; min-height: 140px; display: flex; flex-direction: column }
+#log { flex: 1; overflow: auto; font-size: .75rem; border: 1px solid var(--bd); border-radius: 4px; padding: 4px 6px }
+#armBtn { position: relative; overflow: hidden }
+#armBtn i { position: absolute; inset: 0 auto 0 0; width: 0; background: rgba(255, 255, 255, .5) }
+#armBtn.hold i { width: 100%; transition: width 1s linear }
+@media (max-width: 991px) { body { height: auto } #panes { flex-direction: column } #split { display: none } #right { width: auto !important } }
+</style>
 </head>
 <body>
-<nav class="navbar bg-white border-bottom px-3 gap-3 flex-wrap">
-  <span class="navbar-brand brand fw-semibold mb-0">ORCA V4 <span class="text-secondary fw-normal">/ Ground Control Station</span></span>
-  <div class="input-group input-group-sm w-auto">
-    <span class="input-group-text">Jetson</span>
-    <input id="host" type="text" class="form-control" style="width:9.5rem">
-    <input id="port" type="number" class="form-control" style="width:5.5rem">
-    <button id="connect" class="btn btn-outline-primary">Hubungkan</button>
+<nav class="navbar bg-white border-bottom px-3 py-2 gap-3 flex-wrap">
+  <span class="fw-bold" style="color:var(--pri)">ORCA V4<span class="mut fw-normal"> / Ground Control Station</span></span>
+  <div class="d-flex gap-2 align-items-center small mut">Jetson
+    <input id="host" class="form-control form-control-sm" style="width:9rem">
+    <input id="port" type="number" class="form-control form-control-sm" style="width:5rem">
+    <button id="connect" class="btn btn-sm btn-outline-primary">Connect</button>
   </div>
-  <div class="ms-auto d-flex gap-2 align-items-center">
-    <span id="linkBadge" class="badge text-bg-secondary">DISCONNECTED</span>
-    <span id="armBadge" class="badge text-bg-secondary">ARM: —</span>
-    <span id="age" class="small text-secondary mono">—</span>
-  </div>
+  <div class="ms-auto d-flex gap-2"><span id="linkBadge" class="pill bad">DISCONNECTED</span><span id="armBadge" class="pill">ARM: —</span></div>
 </nav>
 
-<main class="container-fluid p-3">
-  <div class="row g-3">
-    <div class="col-xl-8">
-      <div class="card shadow-sm mb-3">
-        <div class="card-header d-flex justify-content-between align-items-center">
-          <span class="fw-semibold">Kamera</span>
-          <button id="camReload" class="btn btn-sm btn-outline-secondary">Muat ulang</button>
-        </div>
-        <div class="ratio ratio-4x3 bg-dark rounded-bottom">
-          <img id="cam" alt="" class="object-fit-contain">
-          <div id="camMsg" class="d-flex align-items-center justify-content-center text-white-50 text-center p-3">Menunggu koneksi…</div>
-        </div>
+<main id="panes">
+  <section id="left">
+    <div class="card camcard">
+      <div class="d-flex align-items-center gap-1 px-3 pt-2 pb-1">
+        <h6 class="me-auto">Camera</h6>
+        <button id="rec" class="btn btn-sm cb rec">● REC</button>
+        <button id="recStop" class="btn btn-sm cb gray" disabled>STOP REC</button>
+        <button id="camReload" class="btn btn-sm btn-outline-secondary">Refresh</button>
       </div>
-      <div id="tiles" class="row row-cols-2 row-cols-md-4 g-2"></div>
+      <div class="cam"><img id="cam" alt=""><div id="camMsg">Waiting for connection...</div></div>
+      <div class="d-flex gap-3 px-3 pb-2 small mut"><span id="camStatus">CAMERA: OFFLINE</span><b id="recStatus">REC: OFF</b><span id="fps" class="ms-auto">FPS: —</span></div>
     </div>
+    <div id="tiles"></div>
+  </section>
 
-    <div class="col-xl-4">
-      <div class="card shadow-sm mb-3">
-        <div class="card-header fw-semibold">Kontrol manual</div>
-        <div class="card-body">
-          <div class="form-check form-switch fs-5">
-            <input class="form-check-input" type="checkbox" id="manual" disabled>
-            <label class="form-check-label" for="manual">Manual keyboard</label>
-          </div>
-          <div class="small text-secondary my-2">W/S maju-mundur · A/D geser · ↑/↓ naik-turun · ←/→ yaw · Spasi = DISARM. Lepas tombol = netral (1500).</div>
-          <div id="keys" class="d-flex flex-wrap gap-1 mb-2">
-            <kbd data-k="KeyW">W</kbd><kbd data-k="KeyA">A</kbd><kbd data-k="KeyS">S</kbd><kbd data-k="KeyD">D</kbd>
-            <kbd data-k="ArrowUp">↑</kbd><kbd data-k="ArrowDown">↓</kbd><kbd data-k="ArrowLeft">←</kbd><kbd data-k="ArrowRight">→</kbd>
-          </div>
-          <div id="frame" class="mono small mb-3">—</div>
-          <div class="d-grid gap-2">
-            <button id="armBtn" class="btn btn-warning" disabled><i></i><span class="position-relative">Tahan 1 dtk untuk ARM</span></button>
-            <button id="disarmBtn" class="btn btn-danger" disabled>DISARM / NETRAL</button>
-          </div>
-          <div class="form-text">ARM hanya permintaan. Status asli Pixhawk ada di badge ARM (kanan atas).</div>
-        </div>
-      </div>
+  <div id="split"></div>
 
-      <div class="card shadow-sm mb-3">
-        <div class="card-header fw-semibold">Sensor &amp; misi</div>
-        <div class="card-body">
-          <div id="sensors"></div>
-          <hr class="my-2">
-          <div id="missions"></div>
-        </div>
+  <aside id="right">
+    <div class="card p-3">
+      <h6 class="mb-2">Manual control</h6>
+      <div class="form-check form-switch"><input class="form-check-input" type="checkbox" id="manual" disabled><label class="form-check-label" for="manual">Manual keyboard</label></div>
+      <div class="small mut my-2">W/S: maju-mundur • A/D: geser • ↑/↓: naik-turun • ←/→: yaw • Spasi: DISARM • Lepas tombol = netral (1500).</div>
+      <div id="keys" class="d-flex gap-1 mb-1">
+        <kbd data-k="KeyW">W</kbd><kbd data-k="KeyA">A</kbd><kbd data-k="KeyS">S</kbd><kbd data-k="KeyD">D</kbd>
+        <kbd data-k="ArrowUp">↑</kbd><kbd data-k="ArrowDown">↓</kbd><kbd data-k="ArrowLeft">←</kbd><kbd data-k="ArrowRight">→</kbd>
       </div>
-
-      <div class="card shadow-sm">
-        <div class="card-header fw-semibold">Log sistem</div>
-        <div class="card-body p-2"><div id="log" class="mono"></div></div>
-      </div>
+      <div id="frame" class="mono small mut mb-2">—</div>
+      <button id="armBtn" class="btn cb arm w-100 mb-2" disabled><i></i><span class="position-relative">ARM (Tahan 1dtk)</span></button>
+      <button id="disarmBtn" class="btn cb dis w-100 mb-2" disabled>DISARM / NETRAL</button>
+      <div class="small mut">*ARM hanya permintaan, bukan konfirmasi dari Pixhawk.</div>
     </div>
-  </div>
+    <div class="card p-3"><h6 class="mb-2">Sensor &amp; mission</h6><div id="nodes"></div></div>
+    <div class="card p-3 logcard"><h6 class="mb-2">System log</h6><div id="log" class="mono"></div></div>
+  </aside>
 </main>
+<div id="toast" class="position-fixed bottom-0 end-0 m-3" style="z-index:9"></div>
+<script src="config.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

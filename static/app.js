@@ -1,173 +1,198 @@
 'use strict'
 const $ = id => document.getElementById(id)
-const KEYS = { KeyW: ['forward', 1700], KeyS: ['forward', 1300], KeyA: ['lateral', 1300], KeyD: ['lateral', 1700],
-  ArrowUp: ['throttle', 1700], ArrowDown: ['throttle', 1300], ArrowLeft: ['yaw', 1300], ArrowRight: ['yaw', 1700] }
+const API = (new URLSearchParams(location.search).get('api') || window.ORCA_API || '').replace(/\/$/, '')
+const WS_URL = (API ? API.replace(/^http/, 'ws') : (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host) + '/ws'
+// kode tombol -> [nama tombol di backend, sumbu, PWM]
+const KEYS = { KeyW: ['w', 'forward', 1700], KeyS: ['s', 'forward', 1300], KeyA: ['a', 'lateral', 1300], KeyD: ['d', 'lateral', 1700],
+  ArrowUp: ['Up', 'throttle', 1700], ArrowDown: ['Down', 'throttle', 1300], ArrowLeft: ['Left', 'yaw', 1300], ArrowRight: ['Right', 'yaw', 1700] }
 const AXES = ['forward', 'lateral', 'throttle', 'yaw']
-const NEUTRAL = { forward: 1500, lateral: 1500, throttle: 1500, yaw: 1500 }
-const MISSIONS = ['final', 'qualification']
+const NODES = ['depth', 'attitude', 'proximity', 'bridge', 'final', 'qualification']
 const STALE_S = 2
 // [id, label, unit, topik untuk umur data (hanya sensor kontinu)]
-const TILES = [['depth', 'Depth', 'm', 'depth'], ['pressure', 'Pressure', 'mbar', 'depth'], ['roll', 'Roll', '°', 'attitude'],
-  ['pitch', 'Pitch', '°', 'attitude'], ['yaw', 'Yaw', '°', 'attitude'], ['proximity', 'Proximity', ''], ['mission', 'Mission', '']]
-const st = { link: false, manual: false, arm: 'disarm', held: new Set(), lastRx: 0, host: '', camPort: 8081, ws: null }
-let nodeKeys = '', camTimer, holdTimer
+const TILES = [['depth', 'Depth', 'm', 'depth'], ['pressure', 'Pressure', 'mbar', 'depth'], ['roll', 'Roll', '°', 'attitude'], ['pitch', 'Pitch', '°', 'attitude'],
+  ['yaw', 'Yaw', '°', 'attitude'], ['proximity', 'Proximity', ''], ['mission', 'Mission', '']]
+const st = { link: false, manual: false, arm: 'disarm', armed: null, held: new Set(), lastRx: 0, age: {}, camPort: 8081, wsUp: false, ws: null }
+let holdTimer
 
-$('tiles').innerHTML = TILES.map(([id, label]) => `<div class="col"><div class="card tile h-100 shadow-sm"><div class="card-body py-2">
-  <div class="small text-secondary">${label}</div><div class="v mono" id="v-${id}">—</div><div class="small mono" id="a-${id}">&nbsp;</div></div></div></div>`).join('')
+$('tiles').innerHTML = TILES.map(([id, label]) => `<div class="card tile"><div class="small mut">${label}</div><div class="v mono" id="v-${id}">—</div><div class="small mono" id="a-${id}">&nbsp;</div></div>`).join('')
+$('nodes').innerHTML = NODES.map(k => `<div class="d-flex align-items-center gap-2 mb-1"><span class="nm">${k.toUpperCase()}</span><b class="mut small me-auto" id="p-${k}">OFF</b>
+  <button class="btn nb cb gray" data-a="start" data-n="${k}">START</button><button class="btn nb cb stop" data-a="stop" data-n="${k}">STOP</button></div>`).join('')
 
-const log = msg => {
+const now = () => new Date().toTimeString().slice(0, 8)
+const addLog = (t, m) => {
   const d = $('log')
-  d.append(Object.assign(document.createElement('div'), { textContent: new Date().toTimeString().slice(0, 8) + ' ' + msg }))
+  d.append(Object.assign(document.createElement('div'), { textContent: `${t} ${m}` }))
   while (d.childElementCount > 200) d.firstChild.remove()
   d.scrollTop = d.scrollHeight
 }
-const badge = (id, text, color) => { const e = $(id); e.textContent = text; e.className = 'badge text-bg-' + color }
+const toast = m => {
+  const d = Object.assign(document.createElement('div'), { className: 'alert alert-danger py-2 px-3 mb-2 shadow-sm', textContent: m })
+  $('toast').append(d); setTimeout(() => d.remove(), 4000)
+}
+const get = p => fetch(API + p).then(r => r.json()).catch(() => null)
+async function call(path, body) {   // POST ke backend; error (400/503/429, dst.) ditampilkan sebagai toast
+  try {
+    const r = await fetch(API + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) })
+    const j = await r.json().catch(() => ({}))
+    if (!r.ok) throw new Error(j.detail?.[0]?.msg || j.detail || r.statusText)
+    return j
+  } catch (e) { toast(e.message); return null }
+}
 const send = o => st.ws?.readyState === 1 && st.ws.send(JSON.stringify(o))
 
+// ---- WebSocket: semua event berbentuk {type, data} ----
 function connectWS() {
-  const ws = st.ws = new WebSocket(`ws://${location.host}/ws`)
+  const ws = st.ws = new WebSocket(WS_URL)
   ws.onmessage = e => onMsg(JSON.parse(e.data))
-  ws.onclose = () => { setLink(false); setTimeout(connectWS, 2000) }
+  ws.onclose = () => {
+    if (st.wsUp) addLog(now(), 'Backend terputus, mencoba lagi...')
+    st.wsUp = false; setLink(false); setTimeout(connectWS, 2000)
+  }
 }
-
-function onMsg(m) {
-  if (m.type === 'hello') { $('host').value = st.host = m.host; $('port').value = m.port; st.camPort = m.camera_port; setLink(m.connected) }
-  else if (m.type === 'link') setLink(m.connected)
-  else if (m.type === 'ack') log((m.ok ? 'OK: ' : 'ERROR: ') + m.message)
-  else if (m.type === 'telemetry') telemetry(m)
+function onMsg({ type, data: d }) {
+  if (type === 'state') {   // snapshot penuh saat (re)connect
+    st.wsUp = true; st.camPort = d.connection.camera_http_port
+    $('host').value = d.connection.host; $('port').value = d.connection.port
+    $('log').replaceChildren(); d.logs.forEach(l => addLog(l.timestamp, l.message))
+    setLink(d.connection.connected); setManualState(d.manual); telemetry(d.telemetry)
+    send({ type: 'manual_keys', held_keys: [] })   // bersihkan tombol yang mungkin tersisa di backend
+  } else if (type === 'link') { setLink(d.connected); setManualState(d.manual) }
+  else if (type === 'telemetry') telemetry(d)
+  else if (type === 'log') addLog(d.timestamp, d.message)
+  else if (type === 'record_done') pollMedia()
 }
 
 function setLink(on) {
-  if (on === st.link) return
   st.link = on
-  badge('linkBadge', on ? 'CONNECTED' : 'DISCONNECTED', on ? 'success' : 'secondary')
-  if (!on) { if (st.manual) setManual(false, true); badge('armBadge', 'ARM: —', 'secondary') } else loadCam()
+  const b = $('linkBadge'); b.textContent = on ? 'CONNECTED' : 'DISCONNECTED'; b.className = 'pill ' + (on ? 'ok' : 'bad')
+  if (!on) { st.armed = null; setManualState({ enabled: false, arm_state: 'disarm' }) }
   updateButtons()
-  log('TCP ' + (on ? 'CONNECTED' : 'DISCONNECTED'))
 }
-
+function setManualState(m) {
+  st.manual = m.enabled; st.arm = m.arm_state; $('manual').checked = m.enabled
+  if (!m.enabled) release()
+  armBadge(); updateButtons()
+}
+function armBadge() {
+  const [t, c] = !st.link ? ['ARM: —', ''] : st.armed != null ? (st.armed ? ['ARMED', 'bad'] : ['DISARMED', 'ok'])
+    : st.arm === 'arm' ? ['ARM: REQ', 'warn'] : ['ARM: OFF', '']
+  const e = $('armBadge'); e.textContent = t; e.className = 'pill ' + c
+}
 function updateButtons() {
   $('manual').disabled = !st.link
   $('connect').disabled = st.link   // hubungkan ulang = TCP putus = Jetson DISARM
   $('armBtn').disabled = !(st.link && st.manual)
   $('disarmBtn').disabled = !st.link
-  document.querySelectorAll('.node-btn').forEach(b => b.disabled = !st.link)
+  document.querySelectorAll('.nb').forEach(b => b.disabled = !st.link)
 }
 
-function telemetry(m) {
-  st.lastRx = performance.now()
-  const { values = {}, updated = {} } = m.sensor || {}
-  const val = { depth: values.depth?.depth, pressure: values.depth?.pressure, roll: values.attitude?.roll,
-    pitch: values.attitude?.pitch, yaw: values.attitude?.yaw, mission: values.mission,
-    proximity: values.proximity && (values.proximity.triggered ? 'TRIGGERED' : 'IDLE') }
-  for (const [id, , unit, topic] of TILES) {
-    const v = val[id]
+// ---- telemetri ----
+function telemetry(d) {
+  const raw = d.raw || {}, upd = raw.sensor?.updated || {}
+  if (raw.timestamp) st.lastRx = performance.now()
+  // umur data dihitung dari jam Jetson (timestamp paket - waktu update topik), bukan sensor_age backend (beda jam)
+  st.age = Object.fromEntries(['depth', 'attitude'].map(t => [t, upd[t] == null || raw.timestamp == null ? null : raw.timestamp - upd[t]]))
+  for (const [id, , unit] of TILES) {
+    const v = d[id]
     $('v-' + id).textContent = typeof v === 'number' ? `${v.toFixed(2)} ${unit}` : (v || '—')
+  }
+  if (typeof raw.armed === 'boolean') st.armed = raw.armed   // aktif otomatis bila jetson_server melaporkan 'armed'
+  NODES.forEach(k => { const e = $('p-' + k), on = d.processes?.[k]; e.textContent = on ? 'RUN' : 'OFF'; e.style.color = on ? '#10B981' : '' })
+  armBadge(); renderAges()
+}
+function renderAges() {   // terus bertambah walau paket berhenti, sehingga data basi terlihat
+  const extra = st.lastRx ? (performance.now() - st.lastRx) / 1000 : 0
+  for (const [id, , , topic] of TILES) {
     if (!topic) continue
-    const age = updated[topic] == null ? null : m.timestamp - updated[topic]   // keduanya jam Jetson
-    const a = $('a-' + id), stale = age == null || age > STALE_S
+    const age = st.age[topic] == null ? null : st.age[topic] + extra, a = $('a-' + id)
     a.textContent = age == null ? 'NO DATA' : `${age.toFixed(1)} s`
-    a.className = 'small mono ' + (stale ? 'text-danger fw-semibold' : 'text-secondary')
+    a.className = 'small mono ' + (age == null || age > STALE_S ? 'text-danger fw-semibold' : 'mut')
   }
-  if (typeof m.armed === 'boolean') badge('armBadge', m.armed ? 'ARMED' : 'DISARMED', m.armed ? 'danger' : 'success')
-  else badge('armBadge', 'ARM: tidak dilaporkan', 'secondary')
-  renderNodes(m.processes || {})
 }
+setInterval(renderAges, 500)
 
-function renderNodes(p) {
-  const keys = Object.keys(p)
-  if (keys.join() !== nodeKeys) {   // bangun ulang hanya jika daftar node berubah
-    nodeKeys = keys.join()
-    const row = k => `<div class="d-flex align-items-center gap-2 mb-2"><span class="flex-grow-1">${k}</span><span class="badge" id="p-${k}"></span>
-      <button class="btn btn-sm btn-outline-success node-btn" data-a="start" data-n="${k}">Start</button>
-      <button class="btn btn-sm btn-outline-secondary node-btn" data-a="stop" data-n="${k}">Stop</button></div>`
-    $('sensors').innerHTML = keys.filter(k => !MISSIONS.includes(k)).map(row).join('')
-    $('missions').innerHTML = keys.filter(k => MISSIONS.includes(k)).map(row).join('')
-    updateButtons()
-  }
-  for (const [k, on] of Object.entries(p)) { const b = $('p-' + k); b.textContent = on ? 'RUN' : 'OFF'; b.className = 'badge ' + (on ? 'text-bg-success' : 'text-bg-secondary') }
+// ---- kamera (proxy MJPEG backend) & rekaman ----
+const loadCam = () => { $('cam').src = `${API}/api/camera/stream?t=${Date.now()}` }
+$('cam').onerror = () => setTimeout(loadCam, 3000)
+$('camReload').onclick = async () => { await call('/api/camera/reconnect'); loadCam() }
+$('rec').onclick = async () => { await call('/api/recording/start'); pollMedia() }
+$('recStop').onclick = async () => { await call('/api/recording/stop'); pollMedia() }
+async function pollMedia() {
+  const [c, r] = await Promise.all([get('/api/camera/status'), get('/api/recording/status')])
+  $('camStatus').textContent = 'CAMERA: ' + (c ? c.status : 'BACKEND OFFLINE')
+  $('fps').textContent = c?.status === 'LIVE' ? `FPS: ${c.fps.toFixed(1)}` : 'FPS: —'
+  $('camMsg').hidden = c?.status === 'LIVE'
+  $('camMsg').textContent = !c ? 'Backend tidak terhubung' : { STOPPED: 'KAMERA TERHENTI', RECONNECTING: 'VIDEO TERPUTUS / RECONNECTING...' }[c.status] || 'Menghubungkan ke stream kamera...'
+  if (r) { $('recStatus').textContent = r.status; $('rec').disabled = r.active; $('recStop').disabled = !r.active }
 }
+setInterval(pollMedia, 1000)
 
-// ---- kamera (MJPEG terpisah di port 8081) ----
-function loadCam() {
-  clearTimeout(camTimer)
-  $('camMsg').classList.remove('d-none'); $('camMsg').textContent = 'Memuat kamera…'
-  $('cam').src = `http://${st.host}:${st.camPort}/stream.mjpg?t=${Date.now()}`
-}
-$('cam').onload = () => $('camMsg').classList.add('d-none')
-$('cam').onerror = () => {
-  $('camMsg').classList.remove('d-none'); $('camMsg').textContent = 'Kamera tidak tersedia (camera_server.py jalan di Jetson?)'
-  camTimer = setTimeout(() => st.link && loadCam(), 4000)
-}
-$('camReload').onclick = loadCam
-
-// ---- kontrol manual ----
+// ---- kontrol manual (backend yang mengirim frame 10 Hz ke Jetson; browser hanya mengirim tombol yang ditekan) ----
 function frame() {
-  const f = { ...NEUTRAL }
-  for (const a of AXES) {
-    const dirs = [...st.held].map(k => KEYS[k]).filter(([ax]) => ax === a).map(([, pwm]) => pwm)
-    if (dirs.length === 1) f[a] = dirs[0]   // dua tombol berlawanan = netral
-  }
+  const f = { forward: 1500, lateral: 1500, throttle: 1500, yaw: 1500 }, n = {}
+  for (const c of st.held) { const [, ax, pwm] = KEYS[c]; (n[ax] ??= []).push(pwm) }
+  for (const ax in n) if (n[ax].length === 1) f[ax] = n[ax][0]   // dua tombol berlawanan = netral
   return f
 }
-const renderKeys = () => document.querySelectorAll('#keys kbd').forEach(k => k.classList.toggle('on', st.held.has(k.dataset.k)))
-const release = () => { st.held.clear(); renderKeys() }
-
-function setManual(on, linkLost = false) {
-  st.manual = on; $('manual').checked = on; release()
-  if (!on) {
-    st.arm = 'disarm'; $('frame').textContent = '—'
-    if (!linkLost) { send({ action: 'manual', arm_mode: '', ...NEUTRAL }); send({ action: 'manual_release' }) }
-  }
-  updateButtons()
-  log('Manual ' + (on ? 'AKTIF' : 'NONAKTIF'))
+function renderKeys() {
+  document.querySelectorAll('#keys kbd').forEach(k => k.classList.toggle('on', st.held.has(k.dataset.k)))
+  const f = frame(); $('frame').textContent = st.manual ? AXES.map(a => `${a} ${f[a]}`).join('  ') : '—'
 }
-function requestArm() {
-  if (!st.manual || !st.link) return log('Aktifkan manual dulu sebelum ARM')
-  st.arm = 'arm'
-  log('ARM diminta; dikirim di tiap frame manual (cek badge ARM untuk status Pixhawk)')
-}
-function requestDisarm() {
-  st.arm = 'disarm'; release()
-  send({ action: 'manual', arm_mode: 'disarm', ...NEUTRAL })
-  log('DISARM dikirim')
-}
-
-setInterval(() => {   // 10 Hz, sama seperti GUI lama; Jetson netral otomatis jika frame berhenti > 0,5 dtk
-  if (!st.manual || !st.link) return
+function sendKeys() {
   const f = frame()
-  send({ action: 'manual', arm_mode: st.arm, ...f })
-  $('frame').textContent = AXES.map(a => `${a} ${f[a]}`).join('  ')
-}, 100)
-setInterval(() => {
-  $('age').textContent = st.link && st.lastRx ? `telemetri ${((performance.now() - st.lastRx) / 1000).toFixed(1)} s` : '—'
-}, 500)
+  send({ type: 'manual_keys', held_keys: [...st.held].map(c => KEYS[c]).filter(([, a, p]) => f[a] === p).map(k => k[0]) })
+}
+const keysChanged = () => { renderKeys(); sendKeys() }
+const release = () => { st.held.clear(); keysChanged() }
+async function disarm() {
+  release()
+  const j = await call('/api/manual/disarm'); if (j) setManualState(j.data)
+}
 
 addEventListener('keydown', e => {
   if (!st.manual || e.target.matches('input:not([type=checkbox]),textarea')) return
-  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) requestDisarm() }
-  else if (e.code in KEYS) { e.preventDefault(); st.held.add(e.code); renderKeys() }
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) disarm() }
+  else if (e.code in KEYS) { e.preventDefault(); if (!st.held.has(e.code)) { st.held.add(e.code); keysChanged() } }
 })
 addEventListener('keyup', e => {
   if (e.code === 'Space' && st.manual) e.preventDefault()
-  if (st.held.delete(e.code)) renderKeys()
+  if (st.held.delete(e.code)) keysChanged()
 })
-addEventListener('blur', release)   // tab latar belakang melambatkan timer; kosongkan tombol agar tidak "nyangkut"
+addEventListener('blur', release)   // tab latar belakang/pindah jendela: kosongkan tombol agar tidak "nyangkut"
+addEventListener('pagehide', release)
 document.addEventListener('visibilitychange', () => document.hidden && release())
 
 // ---- tombol ----
-$('manual').onchange = e => setManual(e.target.checked)
-$('disarmBtn').onclick = requestDisarm
-$('connect').onclick = () => { st.host = $('host').value.trim(); send({ action: 'connect', host: st.host, port: +$('port').value }) }
-const arm = $('armBtn')
-arm.onpointerdown = () => { if (arm.disabled) return; arm.classList.add('hold'); holdTimer = setTimeout(() => { arm.classList.remove('hold'); requestArm() }, 1000) }
-arm.onpointerup = arm.onpointerleave = arm.onpointercancel = () => { clearTimeout(holdTimer); arm.classList.remove('hold') }
+$('manual').onchange = async e => {
+  const j = await call('/api/manual/toggle', { enabled: e.target.checked })
+  setManualState(j ? j.data : { enabled: st.manual, arm_state: st.arm })   // gagal: kembalikan switch
+}
+$('disarmBtn').onclick = disarm
+$('connect').onclick = () => call('/api/connection', { host: $('host').value.trim(), port: +$('port').value, camera_http_port: st.camPort })
+const armBtn = $('armBtn')
+armBtn.onpointerdown = () => {
+  if (armBtn.disabled) return
+  armBtn.classList.add('hold')
+  holdTimer = setTimeout(async () => {
+    armBtn.classList.remove('hold')
+    const j = await call('/api/manual/arm'); if (j) setManualState(j.data)
+  }, 1000)
+}
+armBtn.onpointerup = armBtn.onpointerleave = armBtn.onpointercancel = () => { clearTimeout(holdTimer); armBtn.classList.remove('hold') }
 document.addEventListener('click', e => {
-  const b = e.target.closest('.node-btn')
-  if (!b) return
-  const { a, n } = b.dataset
-  if (a === 'start' && MISSIONS.includes(n) && st.manual) return log('Nonaktifkan manual sebelum misi otonom')
-  send({ action: a, node: n }); b.blur()
+  const b = e.target.closest('.nb'); if (!b) return
+  call(`/api/nodes/${b.dataset.n}/${b.dataset.a}`); b.blur()   // aturan "matikan manual dulu" ditolak backend (toast)
 })
 
-connectWS()
+// ---- pembatas kolom kiri/kanan (seperti PanedWindow): min kanan 280, min kiri 600 ----
+const split = $('split')
+split.onpointerdown = e => {
+  split.setPointerCapture(e.pointerId)
+  split.onpointermove = m => {
+    const p = $('panes').getBoundingClientRect()
+    $('right').style.width = Math.max(280, Math.min(p.right - 14 - m.clientX - 4, p.width - 28 - 608)) + 'px'
+  }
+}
+split.onpointerup = () => split.onpointermove = null
+
+connectWS(); loadCam(); pollMedia()
