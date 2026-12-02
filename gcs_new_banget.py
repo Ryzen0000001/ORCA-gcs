@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 """ORCA V4 GCS: Embedded MJPEG streaming & MP4 recorder with Figma-styled CustomTkinter UI."""
+import codecs
+import fcntl
 import json
+import os
+import pty
 import queue
+import re
+import signal
 import socket
+import struct
+import subprocess
+import termios
 import threading
 import time
 import io
@@ -17,8 +26,14 @@ except ImportError as exc:
     raise SystemExit("Pillow belum terpasang. Jalankan: python3 -m pip install pillow") from exc
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import messagebox
 import customtkinter as ctk
+
+try:
+    import pyte
+except ImportError:
+    pyte = None
 
 NODES = ['depth', 'attitude', 'proximity', 'bridge', 'final', 'qualification']
 KEYS = {
@@ -36,6 +51,285 @@ TEXT_MAIN = "#1F2937"
 TEXT_MUTED = "#6B7280"
 PRIMARY_BLUE = "#2563EB"
 CAM_BG = "#1E232A"
+
+
+ANSI_RE = re.compile(
+    r'\x1b\[[0-9;?]*[ -/]*[@-~]'
+    r'|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)'
+    r'|\x1b[@-Z\\-_]'
+)
+KEY_MAP = {
+    'Return': b'\r',
+    'KP_Enter': b'\r',
+    'BackSpace': b'\x7f',
+    'Tab': b'\t',
+    'Escape': b'\x1b',
+    'Up': b'\x1b[A',
+    'Down': b'\x1b[B',
+    'Right': b'\x1b[C',
+    'Left': b'\x1b[D',
+    'Home': b'\x1b[H',
+    'End': b'\x1b[F',
+    'Delete': b'\x1b[3~',
+    'Prior': b'\x1b[5~',
+    'Next': b'\x1b[6~',
+}
+
+
+class PtyTerminalWidget(ctk.CTkFrame):
+    """Built-in PTY terminal widget using pure Python stdlib + tk.Text."""
+
+    def __init__(self, master, title="Terminal"):
+        super().__init__(master, fg_color="#111827", corner_radius=6)
+        self.title = title
+        self.master_fd = None
+        self.proc = None
+        self.out_queue = queue.Queue()
+        self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        self._pump_scheduled = False
+        self.cols = 80
+        self.rows = 24
+        self.screen = pyte.Screen(self.cols, self.rows) if pyte is not None else None
+        self.stream = pyte.Stream(self.screen) if self.screen is not None else None
+
+        self.term_font = tkfont.Font(family="Monospace", size=10)
+        self.text = tk.Text(
+            self, bg="#111827", fg="#F9FAFB", insertbackground="#60A5FA",
+            selectbackground="#2563EB", relief="flat", borderwidth=0,
+            font=self.term_font, wrap="char", undo=False
+        )
+        scroll = ctk.CTkScrollbar(self, command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y", padx=(0, 2), pady=4)
+        self.text.pack(side="left", fill="both", expand=True, padx=(8, 2), pady=6)
+
+        mode_hint = "VT100/pyte" if pyte is not None else "mode dasar; install 'pyte' untuk TUI penuh"
+        self.text.insert("1.0", f"{title} siap ({mode_hint}). Klik Start / Connect di atas.\n")
+        self.text.configure(state="disabled")
+
+        self.text.bind("<KeyPress>", self._on_key)
+        self.text.bind("<Button-1>", lambda e: self.text.focus_set())
+        self.text.bind("<Configure>", self._on_resize)
+        self.text.bind("<Control-Shift-V>", self._paste)
+        self.text.bind("<Control-Shift-v>", self._paste)
+
+    def is_running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, cmd_args):
+        self.stop()
+        self._set_text("")
+        self.decoder.reset()
+        self._measure_grid()
+        if self.screen is not None:
+            self.screen.reset()
+            self.screen.resize(self.rows, self.cols)
+
+        master_fd, slave_fd = pty.openpty()
+        env = os.environ.copy()
+        env.setdefault("TERM", "xterm-256color")
+        env["COLUMNS"] = str(self.cols)
+        env["LINES"] = str(self.rows)
+
+        try:
+            proc = subprocess.Popen(
+                cmd_args,
+                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                preexec_fn=lambda: self._setup_slave_tty(slave_fd),
+                env=env, close_fds=True
+            )
+        except OSError as exc:
+            os.close(master_fd)
+            os.close(slave_fd)
+            self._append_text(f"[Gagal menjalankan {cmd_args[0]}: {exc}]\n")
+            return
+
+        os.close(slave_fd)
+        self.master_fd = master_fd
+        self.proc = proc
+        self._apply_winsize()
+        self._append_text(f"$ {' '.join(cmd_args)}\r\n")
+        self.text.focus_set()
+
+        threading.Thread(
+            target=self._reader_worker, args=(master_fd, proc), daemon=True
+        ).start()
+        if not self._pump_scheduled:
+            self._pump_scheduled = True
+            self.after(30, self._pump)
+
+    @staticmethod
+    def _setup_slave_tty(slave_fd):
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
+    def stop(self):
+        fd = self.master_fd
+        self.master_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=1.2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def _reader_worker(self, fd, proc):
+        while self.master_fd == fd:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            self.out_queue.put(self.decoder.decode(data))
+        try:
+            code = proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            code = proc.poll()
+        self.out_queue.put(f"\r\n[Sesi selesai (exit={code})]\r\n")
+
+    def _pump(self):
+        drained = []
+        for _ in range(40):
+            try:
+                drained.append(self.out_queue.get_nowait())
+            except queue.Empty:
+                break
+        if drained:
+            self._append_text("".join(drained))
+
+        if self.is_running() or not self.out_queue.empty():
+            self.after(30, self._pump)
+        else:
+            self._pump_scheduled = False
+
+    def _set_text(self, content):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        if content:
+            self.text.insert("end", content)
+        self.text.configure(state="disabled")
+
+    def _append_text(self, chunk):
+        if self.stream is not None:
+            self.stream.feed(chunk)
+            self._render_pyte_screen()
+            return
+
+        self.text.configure(state="normal")
+        if "\x1b[2J" in chunk:
+            parts = chunk.split("\x1b[2J")
+            self.text.delete("1.0", "end")
+            chunk = parts[-1]
+        cleaned = ANSI_RE.sub("", chunk).replace("\x07", "").replace("\r\n", "\n")
+
+        for part in re.split(r'(\r|\x08|\x7f)', cleaned):
+            if part == "\r":
+                self.text.delete("end-1c linestart", "end-1c")
+            elif part in ("\x08", "\x7f"):
+                cur_line = self.text.get("end-1c linestart", "end-1c")
+                if cur_line:
+                    self.text.delete("end-2c", "end-1c")
+            elif part:
+                self.text.insert("end", part)
+
+        line_count = int(self.text.index("end-1c").split(".")[0])
+        if line_count > 2000:
+            self.text.delete("1.0", f"{line_count - 2000}.0")
+        self.text.see("end")
+        self.text.configure(state="disabled")
+
+    def _render_pyte_screen(self):
+        if self.screen is None:
+            return
+        lines = [line.rstrip() for line in self.screen.display]
+        rendered = "\n".join(lines)
+        cy = min(max(self.screen.cursor.y + 1, 1), self.rows)
+        cx = max(self.screen.cursor.x, 0)
+
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", rendered)
+        self.text.mark_set("insert", f"{cy}.{cx}")
+        self.text.see(f"{cy}.{cx}")
+        self.text.configure(state="disabled")
+
+    def _write_pty(self, data):
+        fd = self.master_fd
+        if fd is None:
+            return
+        try:
+            os.write(fd, data)
+        except OSError:
+            pass
+
+    def _on_key(self, event):
+        if self.master_fd is None:
+            return "break"
+        ctrl = bool(event.state & 0x4)
+        if ctrl and event.keysym.lower() in ("c", "d", "l", "z"):
+            ctrl_map = {"c": b"\x03", "d": b"\x04", "l": b"\x0c", "z": b"\x1a"}
+            self._write_pty(ctrl_map[event.keysym.lower()])
+            return "break"
+        if event.keysym in KEY_MAP:
+            self._write_pty(KEY_MAP[event.keysym])
+            return "break"
+        if event.char:
+            self._write_pty(event.char.encode("utf-8"))
+        return "break"
+
+    def _paste(self, _event=None):
+        try:
+            clip = self.clipboard_get()
+        except tk.TclError:
+            return "break"
+        if clip:
+            self._write_pty(clip.encode("utf-8"))
+        return "break"
+
+    def _measure_grid(self):
+        w = self.text.winfo_width()
+        h = self.text.winfo_height()
+        if w <= 1 or h <= 1:
+            return self.cols, self.rows
+        cw = max(self.term_font.measure("0"), 6)
+        lh = max(self.term_font.metrics("linespace"), 12)
+        self.cols = max((w - 8) // cw, 20)
+        self.rows = max((h - 8) // lh, 5)
+        return self.cols, self.rows
+
+    def _on_resize(self, _event=None):
+        old = (self.cols, self.rows)
+        new = self._measure_grid()
+        if new != old:
+            if self.screen is not None:
+                self.screen.resize(self.rows, self.cols)
+                if self.is_running():
+                    self._render_pyte_screen()
+            self._apply_winsize()
+
+    def _apply_winsize(self):
+        fd = self.master_fd
+        if fd is None:
+            return
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
+        except OSError:
+            pass
 
 
 class ModernGCS(ctk.CTk):
@@ -95,6 +389,9 @@ class ModernGCS(ctk.CTk):
         self.current_host = '192.168.55.100'
         self.current_port = 5000
 
+        # Terminal Lokal & SSH
+        self.terminals = {}
+
         self.build_ui()
 
         # Keyboard & Lifecycle Hooks
@@ -152,21 +449,28 @@ class ModernGCS(ctk.CTk):
         )
         self.badge_arm.pack(side="left", padx=4)
 
-        # ---------------- LAYOUT KONTEN ----------------
-        main_layout = tk.PanedWindow(
-            self, 
-            orient=tk.HORIZONTAL, 
-            bg=BG_APP, 
-            bd=0, 
-            sashwidth=8, 
-            sashcursor="sb_h_double_arrow",
-            sashrelief="flat"
+        # ---------------- LAYOUT KONTEN (TABS) ----------------
+        self.tabview = ctk.CTkTabview(
+            self, fg_color="transparent",
+            segmented_button_fg_color=BORDER_CARD,
+            segmented_button_selected_color=PRIMARY_BLUE,
+            segmented_button_selected_hover_color="#1D4ED8",
+            segmented_button_unselected_color=BG_CARD,
+            segmented_button_unselected_hover_color="#F3F4F6",
+            text_color=TEXT_MAIN,
+            command=self.on_tab_change
         )
-        main_layout.pack(fill="both", expand=True, padx=14, pady=12)
+        self.tabview.pack(fill="both", expand=True, padx=14, pady=(6, 12))
+
+        tab_gcs = self.tabview.add("GCS")
+        tab_term = self.tabview.add("Terminal")
+
+        main_layout = ctk.CTkFrame(tab_gcs, fg_color="transparent")
+        main_layout.pack(fill="both", expand=True)
 
         # ================= KOLOM KIRI: KAMERA & TELEMETRI =================
         col_left = ctk.CTkFrame(main_layout, fg_color="transparent")
-        main_layout.add(col_left, stretch="always", minsize=600)
+        col_left.pack(side="left", fill="both", expand=True, padx=(0, 8))
 
         # Card Kamera Utama
         cam_card = ctk.CTkFrame(col_left, fg_color=BG_CARD, corner_radius=8, border_width=1, border_color=BORDER_CARD)
@@ -235,8 +539,8 @@ class ModernGCS(ctk.CTk):
 
         # ================= KOLOM KANAN: KONTROL, MISI, LOG =================
         col_right = ctk.CTkFrame(main_layout, fg_color="transparent", width=380)
+        col_right.pack(side="right", fill="y", padx=(8, 0))
         col_right.pack_propagate(False)
-        main_layout.add(col_right, stretch="never", minsize=280)
 
         # 1. Card Kontrol Manual
         ctrl_card = ctk.CTkFrame(col_right, fg_color=BG_CARD, corner_radius=8, border_width=1, border_color=BORDER_CARD)
@@ -320,6 +624,88 @@ class ModernGCS(ctk.CTk):
         self.logs.pack(fill="both", expand=True, padx=14, pady=(0, 12))
 
         self.log('Ground station siap. Hubungkan Jetson pada jaringan yang sama.')
+        self.build_terminal_tab(tab_term)
+
+    # ================= TAB TERMINAL LOKAL & SSH =================
+    def build_terminal_tab(self, parent):
+        split = ctk.CTkFrame(parent, fg_color="transparent")
+        split.pack(fill="both", expand=True)
+        split.columnconfigure((0, 1), weight=1, uniform="term_cols")
+        split.rowconfigure(0, weight=1)
+
+        local_header = self._create_terminal_panel(split, 0, "local", "Terminal Lokal", (0, 6))
+        ctk.CTkButton(
+            local_header, text="Stop", width=55, height=24, font=("Arial", 11),
+            fg_color="#FEE2E2", hover_color="#FECACA", text_color="#B91C1C",
+            command=lambda: self.stop_terminal("local")
+        ).pack(side="right", padx=(4, 0))
+        ctk.CTkButton(
+            local_header, text="Start / Restart", width=95, height=24, font=("Arial", 11, "bold"),
+            fg_color=PRIMARY_BLUE, hover_color="#1D4ED8", text_color="#FFFFFF",
+            command=self.start_local_terminal
+        ).pack(side="right")
+
+        ssh_header = self._create_terminal_panel(split, 1, "ssh", "Terminal SSH", (6, 0))
+        ctk.CTkButton(
+            ssh_header, text="Disconnect", width=80, height=24, font=("Arial", 11),
+            fg_color="#FEE2E2", hover_color="#FECACA", text_color="#B91C1C",
+            command=lambda: self.stop_terminal("ssh")
+        ).pack(side="right", padx=(4, 0))
+        ctk.CTkButton(
+            ssh_header, text="Connect SSH", width=95, height=24, font=("Arial", 11, "bold"),
+            fg_color=PRIMARY_BLUE, hover_color="#1D4ED8", text_color="#FFFFFF",
+            command=self.start_ssh_terminal
+        ).pack(side="right", padx=(4, 0))
+
+        self.ent_ssh_port = ctk.CTkEntry(
+            ssh_header, width=48, height=24,
+            placeholder_text="22", corner_radius=6
+        )
+        self.ent_ssh_port.insert(0, "22")
+        self.ent_ssh_port.pack(side="right", padx=(2, 0))
+        ctk.CTkLabel(ssh_header, text="Port:", font=("Arial", 11), text_color=TEXT_MUTED).pack(side="right", padx=(6, 0))
+        self.ent_ssh_user = ctk.CTkEntry(
+            ssh_header, width=105, height=24,
+            placeholder_text="username", corner_radius=6
+        )
+        self.ent_ssh_user.pack(side="right", padx=(2, 0))
+        ctk.CTkLabel(ssh_header, text="User:", font=("Arial", 11), text_color=TEXT_MUTED).pack(side="right", padx=(4, 0))
+
+    def _create_terminal_panel(self, parent, col, key, title, padx):
+        card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=8, border_width=1, border_color=BORDER_CARD)
+        card.grid(row=0, column=col, sticky="nsew", padx=padx)
+
+        header = ctk.CTkFrame(card, fg_color="transparent", height=36)
+        header.pack(fill="x", padx=12, pady=(8, 6))
+        ctk.CTkLabel(header, text=title, font=("Arial", 13, "bold"), text_color=TEXT_MAIN).pack(side="left")
+
+        term = PtyTerminalWidget(card, title=title)
+        term.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.terminals[key] = term
+        return header
+
+    def on_tab_change(self):
+        if self.tabview.get() != "GCS":
+            self.held.clear()
+            local_term = self.terminals.get("local")
+            if local_term is not None and not local_term.is_running():
+                self.after(50, self.start_local_terminal)
+
+    def start_local_terminal(self):
+        shell = os.environ.get("SHELL", "/bin/bash")
+        self.terminals["local"].start([shell])
+
+    def start_ssh_terminal(self):
+        host = self.hostname.get().strip() or self.current_host or "192.168.55.100"
+        user = self.ent_ssh_user.get().strip()
+        port = self.ent_ssh_port.get().strip() or "22"
+        target = f"{user}@{host}" if user else host
+        self.terminals["ssh"].start(["ssh", "-p", port, target])
+
+    def stop_terminal(self, key):
+        term = self.terminals.get(key)
+        if term is not None:
+            term.stop()
 
     # ================= LOGIKA KAMERA & PEREKAM MP4 =================
     def reconnect_camera(self):
@@ -629,6 +1015,8 @@ class ModernGCS(ctk.CTk):
         self.log('DISARM diminta.')
 
     def key_down(self, event):
+        if self.tabview.get() != "GCS":
+            return
         if not self.manual_enabled or isinstance(event.widget, (tk.Entry, tk.Text, ctk.CTkEntry)):
             return
         if event.keysym in KEYS:
@@ -754,6 +1142,8 @@ class ModernGCS(ctk.CTk):
     def close(self):
         self.arm_state = 'disarm'
         self.stop_camera()
+        self.stop_terminal('local')
+        self.stop_terminal('ssh')
         self.stop.set()
         if self.record_thread is not None and self.record_thread.is_alive():
             self.record_thread.join(timeout=5.0)
